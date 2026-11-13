@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import re
 import datetime
 import smtplib
 from email.mime.text import MIMEText
@@ -22,6 +24,10 @@ BASE_URL = "https://api.spacebasic.com"
 ALERT_SENDER_EMAIL = os.getenv("ALERT_SENDER_EMAIL")
 ALERT_SENDER_PASSWORD = os.getenv("ALERT_SENDER_PASSWORD")
 
+# Explicit IST Timezone (UTC + 5:30)
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
 def send_expiration_notification(recipient_email, user_identifier):
     if not ALERT_SENDER_EMAIL or not ALERT_SENDER_PASSWORD:
         print(f"[ALERT WARNING] Alert sender credentials missing. Skipping email to {recipient_email}.")
@@ -33,7 +39,7 @@ def send_expiration_notification(recipient_email, user_identifier):
         f"Your SpaceBasic session link or credentials for [{user_identifier}] have expired or failed.\n\n"
         f"Automated daily meal bookings are currently PAUSED for your account.\n\n"
         f"Please update your link or credentials to reactivate bookings:\n"
-        f"https://autobook.streamlit.app\n\n"
+        f"https://messconquers.streamlit.app\n\n"
         f"— MessConquers Automated Bot"
     )
 
@@ -51,9 +57,13 @@ def send_expiration_notification(recipient_email, user_identifier):
     except Exception as e:
         print(f"[{user_identifier}] Failed to dispatch alert email: {e}")
 
+
 def get_target_date_info():
-    target_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
-    return target_dt.strftime("%Y-%m-%d"), target_dt.strftime("%A").lower()
+    # Always calculate tomorrow's date strictly in IST (UTC+5:30)
+    now_ist = datetime.datetime.now(IST)
+    target_dt = now_ist + datetime.timedelta(days=1)
+    return target_dt.strftime("%Y-%m-%d"), target_dt.strftime("%A").lower().strip()
+
 
 def extract_user_id(token, fallback_val=None):
     try:
@@ -64,6 +74,7 @@ def extract_user_id(token, fallback_val=None):
     except Exception:
         pass
     return str(fallback_val) if fallback_val else ""
+
 
 def resolve_authentication(user):
     auth_type = user.get("auth_type", "password")
@@ -95,6 +106,63 @@ def resolve_authentication(user):
 
     raise Exception("No valid authentication record found.")
 
+
+def normalize_text(text: str) -> str:
+    """Normalizes hyphens, underscores, parentheses, and extra spaces."""
+    cleaned = re.sub(r"[-_()/\[\]]+", " ", str(text or "").lower())
+    return " ".join(cleaned.split())
+
+
+def classify_meal_diet(meal_obj: dict) -> str:
+    """
+    Classifies a SpaceBasic meal item into strictly one of:
+    'non veg', 'eggetarian', or 'veg'.
+    """
+    raw_fields = " ".join([
+        str(meal_obj.get("mealName") or ""),
+        str(meal_obj.get("mealType") or ""),
+        str(meal_obj.get("foodType") or ""),
+        str(meal_obj.get("category") or ""),
+        str(meal_obj.get("description") or "")
+    ])
+    norm = normalize_text(raw_fields)
+
+    # Check Non-Veg first so 'non veg' is never misclassified as 'veg'
+    if "non veg" in norm or "nonveg" in norm or "chicken" in norm or "mutton" in norm or "fish" in norm:
+        return "non veg"
+
+    # Check Eggetarian / Egg second
+    if "egg" in norm or "eggetarian" in norm:
+        return "eggetarian"
+
+    # Otherwise it is Veg
+    return "veg"
+
+
+def get_day_skips(raw_skips, day_name: str) -> set:
+    """Safely extracts skipped meals for day_name regardless of dict/string casing."""
+    if not raw_skips:
+        return set()
+
+    if isinstance(raw_skips, str):
+        try:
+            raw_skips = json.loads(raw_skips)
+        except Exception:
+            return set()
+
+    if not isinstance(raw_skips, dict):
+        return set()
+
+    day_key = day_name.lower().strip()
+    for k, v in raw_skips.items():
+        if str(k).lower().strip() == day_key:
+            if isinstance(v, list):
+                return {str(item).lower().strip() for item in v}
+            elif isinstance(v, str):
+                return {s.lower().strip() for s in v.split(",") if s.strip()}
+    return set()
+
+
 def fetch_menu_and_book(session, token, user_id, tenant_id, date_str, meal_type, preference):
     headers = {
         "Authorization": f"Bearer {token}",
@@ -111,17 +179,48 @@ def fetch_menu_and_book(session, token, user_id, tenant_id, date_str, meal_type,
         return False, f"HTTP {menu_resp.status_code} on menu fetch"
 
     meals_list = menu_resp.json().get("result", {}).get("meals", [])
-    target_meal_id = None
-    pref_clean = preference.strip().lower()
+    if not meals_list:
+        return False, f"Menu not uploaded yet for {date_str}"
 
+    meal_slot_clean = meal_type.strip().lower()
+    pref_norm = normalize_text(preference)
+    if "non" in pref_norm:
+        desired_diet = "non veg"
+    elif "egg" in pref_norm:
+        desired_diet = "eggetarian"
+    else:
+        desired_diet = "veg"
+
+    # Filter meals belonging to this slot (Breakfast / Lunch / Dinner)
+    slot_meals = []
     for meal in meals_list:
-        m_name = (meal.get("mealName") or "").lower()
-        if meal_type.lower() in m_name:
-            if pref_clean in m_name:
+        m_name = normalize_text(meal.get("mealName") or "")
+        if meal_slot_clean in m_name:
+            slot_meals.append((meal, classify_meal_diet(meal)))
+
+    if not slot_meals:
+        return False, f"No {meal_type} slot found in menu"
+
+    # 1. Exact diet match (e.g., Non Veg == Non Veg)
+    target_meal_id = None
+    matched_diet = None
+    for meal, diet in slot_meals:
+        if diet == desired_diet:
+            target_meal_id = meal.get("mealId")
+            matched_diet = diet
+            break
+
+    # 2. Smart fallback ONLY if the college is not serving that option today
+    # (e.g., pure Veg day on Tuesday, or no separate Egg counter today)
+    if not target_meal_id:
+        for meal, diet in slot_meals:
+            if diet == "veg":
                 target_meal_id = meal.get("mealId")
+                matched_diet = "veg (fallback - preferred diet not on menu today)"
                 break
-            elif not target_meal_id:
-                target_meal_id = meal.get("mealId")
+        if not target_meal_id:
+            target_meal_id = slot_meals[0][0].get("mealId")
+            matched_diet = slot_meals[0][1]
 
     if not target_meal_id:
         return False, f"No matching mealId for {meal_type} ({preference})"
@@ -135,7 +234,8 @@ def fetch_menu_and_book(session, token, user_id, tenant_id, date_str, meal_type,
         "isSpecial": 0
     }
     rsvp_resp = session.post(rsvp_url, json=payload, headers=headers, timeout=20)
-    return rsvp_resp.status_code in (200, 201), rsvp_resp.text
+    return rsvp_resp.status_code in (200, 201), f"Booked [{matched_diet}] - {rsvp_resp.text}"
+
 
 def process_user(user, date_str, day_name):
     ident = user.get("spacebasic_id") or user.get("email")
@@ -170,29 +270,31 @@ def process_user(user, date_str, day_name):
         print(f"[{ident}] Could not extract SpaceBasic User ID from token or database.")
         return
 
-    skips = user.get("skip_days") or {}
-    day_skips = [s.lower() for s in skips.get(day_name, [])]
+    day_skips = get_day_skips(user.get("skip_days"), day_name)
+    if day_skips:
+        print(f"[{ident}] Configured skips for {day_name.capitalize()}: {sorted(list(day_skips))}")
 
     meals_plan = [
         ("Breakfast", "Veg"),
-        ("Lunch", user.get("lunch_preference", "Non Veg")),
-        ("Dinner", user.get("dinner_preference", "Non Veg"))
+        ("Lunch", user.get("lunch_preference") or "Non Veg"),
+        ("Dinner", user.get("dinner_preference") or "Non Veg")
     ]
 
     session = requests.Session()
     for meal_type, pref in meals_plan:
-        if meal_type.lower() in day_skips:
-            print(f"[{ident}] Skipping {meal_type} per skip preferences.")
+        if meal_type.lower().strip() in day_skips:
+            print(f"[{ident}] Skipping {meal_type} on {day_name.capitalize()} per skip preferences.")
             continue
 
         try:
             success, msg = fetch_menu_and_book(session, token, uid, tenant_id, date_str, meal_type, pref)
             if success:
-                print(f"[{ident}] SUCCESS: {meal_type} ({pref}) booked.")
+                print(f"[{ident}] SUCCESS: {meal_type} (Pref: {pref}) -> {msg}")
             else:
                 print(f"[{ident}] FAILED: {meal_type} -> {msg}")
         except Exception as net_err:
             print(f"[{ident}] Network exception during {meal_type}: {net_err}")
+
 
 def main():
     date_str, day_name = get_target_date_info()
@@ -209,6 +311,7 @@ def main():
     for user in active_users:
         process_user(user, date_str, day_name)
     print("\n[COMPLETE] Daily run finished.")
+
 
 if __name__ == "__main__":
     main()
